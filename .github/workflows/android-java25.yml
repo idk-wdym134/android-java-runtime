@@ -47,6 +47,8 @@ jobs:
           git -C openjdk-25 remote add origin https://github.com/openjdk/jdk25u
           git -C openjdk-25 fetch --depth 1 origin "$SOURCE_SHA"
           git -C openjdk-25 checkout --detach FETCH_HEAD
+          python3 ../scripts/prepare-android-patches.py openjdk-25 patches/jre_25/android/jdk25u_android.diff
+          git -C openjdk-25 apply --check ../patches/jre_25/android/jdk25u_android.diff
           EOF
           chmod +x 5_clonejdk.sh
       - name: Cross compile Android ARM64
