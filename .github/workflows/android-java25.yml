@@ -1,0 +1,95 @@
+name: Android Java 25 ARM64
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        type: choice
+        options: [source, repack, both]
+        default: both
+      source_sha:
+        description: OpenJDK 25u full commit SHA
+        default: bf5c6a884db0a675748c4d5af0024fab7a4c649e
+        type: string
+  push:
+    paths: ['.github/workflows/android-java25.yml', 'scripts/validate.sh']
+permissions:
+  contents: read
+jobs:
+  source:
+    if: github.event_name == 'push' || inputs.mode != 'repack'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: MojoLauncher/android-openjdk-build-multiarch
+          ref: 0e50fe0272c635c8ac49f71903038e7c2936b923
+          path: upstream
+      - uses: actions/setup-java@v4
+        with:
+          distribution: zulu
+          java-version: '25'
+      - name: Dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y autoconf python3 python-is-python3 unzip zip systemtap-sdt-dev libxtst-dev libasound2-dev libelf-dev libfontconfig1-dev libx11-dev libxext-dev libxrandr-dev libxrender-dev libxt-dev clang lld cmake xz-utils
+      - name: Pin target OpenJDK source
+        working-directory: upstream
+        env:
+          SOURCE_SHA: ${{ inputs.source_sha || 'bf5c6a884db0a675748c4d5af0024fab7a4c649e' }}
+        run: |
+          [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          cat > 5_clonejdk.sh <<'EOF'
+          #!/bin/bash
+          set -eu
+          git init openjdk-25
+          git -C openjdk-25 remote add origin https://github.com/openjdk/jdk25u
+          git -C openjdk-25 fetch --depth 1 origin "$SOURCE_SHA"
+          git -C openjdk-25 checkout --detach FETCH_HEAD
+          EOF
+          chmod +x 5_clonejdk.sh
+      - name: Cross compile Android ARM64
+        working-directory: upstream
+        env:
+          TARGET_VERSION: '25'
+          SOURCE_SHA: ${{ inputs.source_sha || 'bf5c6a884db0a675748c4d5af0024fab7a4c649e' }}
+        run: |
+          export ANDROID_NDK_HOME="$PWD/android-ndk-r28c"
+          bash 1_ci_build_arch_aarch64.sh
+      - name: Package and verify
+        env:
+          SOURCE_SHA: ${{ inputs.source_sha || 'bf5c6a884db0a675748c4d5af0024fab7a4c649e' }}
+        run: |
+          mkdir -p dist
+          cp upstream/jre25-arm64-*-release.tar.xz dist/openjdk-25-android-arm64.tar.xz
+          bash scripts/validate.sh dist/openjdk-25-android-arm64.tar.xz
+          printf 'Build scripts: %s\nOpenJDK source: %s\nHost JDK: Azul Zulu 25\n' 0e50fe0272c635c8ac49f71903038e7c2936b923 "$SOURCE_SHA" > dist/provenance.txt
+          (cd dist && sha256sum *.tar.xz > SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: openjdk-25-android-arm64
+          path: dist/
+          if-no-files-found: error
+  repack:
+    if: github.event_name == 'push' || inputs.mode != 'source'
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download and verify upstream baseline
+        run: |
+          curl -fL --retry 3 https://github.com/MojoLauncher/android-openjdk-build-multiarch/releases/download/rolling/jre25-pojav.zip -o baseline.zip
+          echo '2fcdc78670a728d10328da77660e9fc092f766e1e92d83ec242c27f0735f5c7e  baseline.zip' | sha256sum -c -
+          unzip -q baseline.zip -d baseline
+          mkdir -p runtime dist
+          tar -xJf baseline/universal.tar.xz -C runtime
+          tar -xJf baseline/bin-arm64.tar.xz -C runtime
+          tar -cJf dist/mojo-jre25-arm64-repacked.tar.xz -C runtime .
+          bash scripts/validate.sh dist/mojo-jre25-arm64-repacked.tar.xz
+          printf '%s\n' 'MojoLauncher rolling Java 25 asset, 2025-12-29; repacked, not rebuilt.' > dist/provenance.txt
+          (cd dist && sha256sum *.tar.xz > SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mojo-jre25-arm64-repacked
+          path: dist/
+          if-no-files-found: error
