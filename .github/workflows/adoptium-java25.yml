@@ -91,6 +91,11 @@ jobs:
             git -C openjdk-25 apply "../$patch"
           done < <(find patches/jre_25/android -name '*.diff' -print0)
           git -C openjdk-25 reset --hard HEAD
+          # reset restores tracked files; clean removes files created by patch preflight.
+          # The entire extracted source snapshot was tracked with git add -f above.
+          git -C openjdk-25 clean -fdx
+          test -z "$(git -C openjdk-25 status --porcelain --untracked-files=all)"
+          echo 'Preflight passed; pristine source tree restored for upstream build.'
           printf '#!/bin/bash\nset -eu\ntest -d openjdk-25/.git\n' > 5_clonejdk.sh
           chmod +x 5_clonejdk.sh
       - uses: actions/setup-java@v4
