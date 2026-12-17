@@ -70,6 +70,22 @@ jobs:
           git -C openjdk-25 add -f .
           git -C openjdk-25 -c user.name=CI -c user.email=ci@example.invalid commit -qm "Imported verified Adoptium source release"
           python3 ../scripts/prepare-android-patches.py openjdk-25 patches/jre_25/android/jdk25u_android.diff
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path("patches/jre_25/android/jdk25u_android.diff")
+          text = p.read_text()
+          old = "@@ -42,8 +42,8 @@ m4_include([lib-tests.m4])\n AC_DEFUN_ONCE([LIB_DETERMINE_DEPENDENCIES],\n [\n   # Check if X11 is needed\n-  if test \"x$OPENJDK_TARGET_OS\" = xwindows || test \"x$OPENJDK_TARGET_OS\" = xmacosx; then\n-    # No X11 support on windows or macosx\n+  if test \"x$OPENJDK_TARGET_OS\" = xwindows || test \"x$OPENJDK_TARGET_OS\" = xmacosx || test \"x$OPENJDK_TARGET_OS\" = xandroid; then\n+    # No X11 support on windows, macosx or android\n     NEEDS_LIB_X11=false\n   else\n     # All other instances need X11, even if building headless only, libawt still\n"
+          new = "@@ -42,9 +42,10 @@ m4_include([lib-tests.m4])\n AC_DEFUN_ONCE([LIB_DETERMINE_DEPENDENCIES],\n [\n   # Check if X11 is needed\n   if test \"x$OPENJDK_TARGET_OS\" = xwindows ||\n      test \"x$OPENJDK_TARGET_OS\" = xmacosx ||\n+     test \"x$OPENJDK_TARGET_OS\" = xandroid ||\n      test \"x$ENABLE_HEADLESS_ONLY\" = xtrue; then\n     NEEDS_LIB_X11=false\n   else\n     # All other instances need X11 for libawt.\n"
+          if text.count(old) != 1:
+              raise SystemExit("Unexpected X11 patch context; manual rebase required.")
+          text = text.replace(old, new)
+          old_header = "@@ -52,8 +52,8 @@ AC_DEFUN_ONCE([LIB_DETERMINE_DEPENDENCIES],"
+          if text.count(old_header) != 1:
+              raise SystemExit("Unexpected fontconfig hunk.")
+          text = text.replace(old_header, old_header.replace("+52,8", "+53,8"))
+          p.write_text(text)
+          print("Rebased X11 dependency hunk, preserving headless-only and Android conditions.")
+          PY
           while IFS= read -r -d '' patch; do
             git -C openjdk-25 apply --check "../$patch"
             git -C openjdk-25 apply "../$patch"
