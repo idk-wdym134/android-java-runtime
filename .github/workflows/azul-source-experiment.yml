@@ -1,0 +1,119 @@
+name: Azul source snapshot - Android Java 25 experiment
+on:
+  workflow_dispatch:
+    inputs:
+      source_sha256:
+        description: SHA-256 of the exact Azul-provided Java 25 source tar archive
+        required: true
+        type: string
+      mode:
+        description: Check patch compatibility first, or compile a runtime
+        type: choice
+        options: [preflight, build]
+        default: preflight
+permissions:
+  contents: read
+jobs:
+  experiment:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: MojoLauncher/android-openjdk-build-multiarch
+          ref: 0e50fe0272c635c8ac49f71903038e7c2936b923
+          path: upstream
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Fetch and verify requested source snapshot
+        env:
+          SOURCE_URL: ${{ secrets.AZUL_SOURCE_URL }}
+          SOURCE_SHA256: ${{ inputs.source_sha256 }}
+        run: |
+          set -euo pipefail
+          if [[ "$SOURCE_URL" != https://* ]]; then
+            echo "Set AZUL_SOURCE_URL to the HTTPS download URL supplied by Azul." >&2
+            exit 1
+          fi
+          [[ "$SOURCE_SHA256" =~ ^[a-fA-F0-9]{64}$ ]] || { echo "Expected a 64-digit SHA-256." >&2; exit 1; }
+          # Do not print a private download URL or upload the original archive.
+          curl --fail --silent --location --retry 3 --proto '=https' --proto-redir '=https' "$SOURCE_URL" -o "$RUNNER_TEMP/azul-source.tar"
+          printf '%s  %s\n' "$SOURCE_SHA256" "$RUNNER_TEMP/azul-source.tar" | sha256sum -c -
+      - name: Extract and check source structure
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os, pathlib, shutil, tarfile
+          root = pathlib.Path(os.environ["RUNNER_TEMP"]) / "azul-extracted"
+          root.mkdir()
+          with tarfile.open(pathlib.Path(os.environ["RUNNER_TEMP"]) / "azul-source.tar", "r:*") as archive:
+              archive.extractall(root, filter="data")
+          candidates = [p.parent.parent.parent for p in root.rglob("make/conf/version-numbers")
+                        if (p.parent.parent.parent / "configure").is_file()
+                        and (p.parent.parent.parent / "src/hotspot").is_dir()]
+          if len(candidates) != 1:
+              raise SystemExit("Expected exactly one complete OpenJDK source tree.")
+          source = candidates[0]
+          version = (source / "make/conf/version-numbers").read_text()
+          if not any(line.strip() == "DEFAULT_VERSION_FEATURE=25" for line in version.splitlines()):
+              raise SystemExit("Source is not identified as Java 25.")
+          if (source / ".git").exists() or (source / ".git").is_symlink():
+              raise SystemExit("Source archive must not contain Git repository metadata.")
+          shutil.move(str(source), "upstream/openjdk-25")
+          print("Java 25 source structure found.")
+          PY
+          rm -f "$RUNNER_TEMP/azul-source.tar"
+      - name: Check Android patches without compiling
+        working-directory: upstream
+        run: |
+          set -euo pipefail
+          git -C openjdk-25 init
+          git -C openjdk-25 add -f .
+          git -C openjdk-25 -c user.name=CI -c user.email=ci@example.invalid commit -qm "Imported source snapshot"
+          python3 ../scripts/prepare-android-patches.py openjdk-25 patches/jre_25/android/jdk25u_android.diff
+          for patch in patches/jre_25/android/*.diff; do
+            git -C openjdk-25 apply --check "../$patch"
+            git -C openjdk-25 apply "../$patch"
+          done
+          git -C openjdk-25 reset --hard HEAD
+          printf '#!/bin/bash\nset -eu\ntest -d openjdk-25/.git\n' > 5_clonejdk.sh
+          chmod +x 5_clonejdk.sh
+      - uses: actions/setup-java@v4
+        if: inputs.mode == 'build'
+        with:
+          distribution: zulu
+          java-version: '25'
+      - name: Install build dependencies
+        if: inputs.mode == 'build'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y autoconf python3 python-is-python3 unzip zip systemtap-sdt-dev libxtst-dev libasound2-dev libelf-dev libfontconfig1-dev libx11-dev libxext-dev libxrandr-dev libxrender-dev libxt-dev clang lld cmake xz-utils
+      - name: Cross compile Android ARM64
+        if: inputs.mode == 'build'
+        working-directory: upstream
+        env:
+          TARGET_VERSION: '25'
+        run: |
+          export ANDROID_NDK_HOME="$PWD/android-ndk-r28c"
+          bash 1_ci_build_arch_aarch64.sh
+      - name: Package and validate experimental runtime
+        if: inputs.mode == 'build'
+        env:
+          SOURCE_SHA256: ${{ inputs.source_sha256 }}
+        run: |
+          mkdir -p dist
+          cp upstream/jre25-arm64-*-release.tar.xz dist/java25-azul-source-experimental-android-arm64.tar.xz
+          bash scripts/validate.sh dist/java25-azul-source-experimental-android-arm64.tar.xz
+          printf 'Source archive SHA-256: %s\nAndroid build scripts: %s\nHost JDK: Azul Zulu 25\nUnofficial experimental port; provenance depends on supplied source. Not an Azul-certified distribution.\n' "$SOURCE_SHA256" 0e50fe0272c635c8ac49f71903038e7c2936b923 > dist/provenance.txt
+          (cd dist && sha256sum *.tar.xz > SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        if: inputs.mode == 'build'
+        with:
+          name: java25-azul-source-experimental-android-arm64
+          path: dist/
+          if-no-files-found: error
