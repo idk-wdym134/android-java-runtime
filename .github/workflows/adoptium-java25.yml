@@ -1,0 +1,115 @@
+name: Adoptium Java 25.0.5.1 Android ARM64
+on:
+  push:
+    paths: ['.github/workflows/adoptium-java25.yml']
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: Check patches only, or compile
+        type: choice
+        options: [build, preflight]
+        default: build
+permissions:
+  contents: read
+jobs:
+  android:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 180
+    env:
+      SOURCE_SHA256: 3fb4af3a690f6c0f47462f3f813a8f09dc4a237f0c6ab462a764f15bc15313a7
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: MojoLauncher/android-openjdk-build-multiarch
+          ref: 0e50fe0272c635c8ac49f71903038e7c2936b923
+          path: upstream
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Download official Adoptium source release and verify SHA-256
+        run: |
+          set -euo pipefail
+          curl --fail --location --retry 3 --proto '=https' --proto-redir '=https' 'https://github.com/adoptium/temurin25-binaries/releases/download/jdk-25.0.5.1%2B2/OpenJDK25U-jdk-sources_25.0.5.1_2.tar.gz' -o "$RUNNER_TEMP/temurin-source.tar.gz"
+          printf '%s  %s\n' "$SOURCE_SHA256" "$RUNNER_TEMP/temurin-source.tar.gz" | sha256sum -c -
+      - name: Extract and verify Java 25.0.5.1 source
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os, pathlib, shutil, tarfile
+          root = pathlib.Path(os.environ["RUNNER_TEMP"]) / "temurin-extracted"
+          root.mkdir()
+          with tarfile.open(pathlib.Path(os.environ["RUNNER_TEMP"]) / "temurin-source.tar.gz", "r:gz") as archive:
+              archive.extractall(root, filter="data")
+          candidates = [p.parents[2] for p in root.rglob("version-numbers.conf")
+                        if p.parent.name == "conf" and p.parent.parent.name == "make"
+                        and (p.parents[2] / "configure").is_file()
+                        and (p.parents[2] / "src/hotspot").is_dir()]
+          if len(candidates) != 1:
+              raise SystemExit("Expected exactly one complete OpenJDK source tree.")
+          source = candidates[0]
+          version = (source / "make/conf/version-numbers.conf").read_text().splitlines()
+          for expected in ("DEFAULT_VERSION_FEATURE=25", "DEFAULT_VERSION_INTERIM=0",
+                           "DEFAULT_VERSION_UPDATE=5", "DEFAULT_VERSION_PATCH=1"):
+              if expected not in [line.strip() for line in version]:
+                  raise SystemExit("Unexpected source version: " + expected)
+          if (source / ".git").exists() or (source / ".git").is_symlink():
+              raise SystemExit("Unexpected Git metadata in source archive.")
+          shutil.move(str(source), "upstream/openjdk-25")
+          print("Verified source tree version 25.0.5.1")
+          PY
+          rm -f "$RUNNER_TEMP/temurin-source.tar.gz"
+      - name: Preflight Android patches
+        working-directory: upstream
+        run: |
+          set -euo pipefail
+          git -C openjdk-25 init
+          git -C openjdk-25 add -f .
+          git -C openjdk-25 -c user.name=CI -c user.email=ci@example.invalid commit -qm "Imported verified Adoptium source release"
+          python3 ../scripts/prepare-android-patches.py openjdk-25 patches/jre_25/android/jdk25u_android.diff
+          while IFS= read -r -d '' patch; do
+            git -C openjdk-25 apply --check "../$patch"
+            git -C openjdk-25 apply "../$patch"
+          done < <(find patches/jre_25/android -name '*.diff' -print0)
+          git -C openjdk-25 reset --hard HEAD
+          printf '#!/bin/bash\nset -eu\ntest -d openjdk-25/.git\n' > 5_clonejdk.sh
+          chmod +x 5_clonejdk.sh
+      - uses: actions/setup-java@v4
+        if: github.event_name == 'push' || inputs.mode == 'build'
+        with:
+          distribution: temurin
+          java-version: '25'
+      - name: Install build dependencies
+        if: github.event_name == 'push' || inputs.mode == 'build'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y autoconf python3 python-is-python3 unzip zip systemtap-sdt-dev libxtst-dev libasound2-dev libelf-dev libfontconfig1-dev libx11-dev libxext-dev libxrandr-dev libxrender-dev libxt-dev clang lld cmake xz-utils
+      - name: Cross compile Android ARM64
+        if: github.event_name == 'push' || inputs.mode == 'build'
+        working-directory: upstream
+        env:
+          TARGET_VERSION: '25'
+          AUTOCONF_EXTRA_ARGS: '--with-version-build=2 --with-version-pre= --with-version-opt=android-custom'
+        run: |
+          export ANDROID_NDK_HOME="$PWD/android-ndk-r28c"
+          bash 1_ci_build_arch_aarch64.sh
+      - name: Package and verify Android runtime
+        if: github.event_name == 'push' || inputs.mode == 'build'
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          cp upstream/jre25-arm64-*-release.tar.xz dist/java25-adoptium-android-arm64.tar.xz
+          bash scripts/validate.sh dist/java25-adoptium-android-arm64.tar.xz
+          tar -xJOf dist/java25-adoptium-android-arm64.tar.xz release 2>/dev/null > "$RUNNER_TEMP/runtime-release" || tar -xJOf dist/java25-adoptium-android-arm64.tar.xz ./release > "$RUNNER_TEMP/runtime-release"
+          grep -E '^JAVA_VERSION="25\.0\.5\.1([+-]|")' "$RUNNER_TEMP/runtime-release"
+          printf 'Adoptium source release: jdk-25.0.5.1+2\nSource archive SHA-256: %s\nAndroid build scripts: %s\nHost JDK: Eclipse Temurin 25\nUnofficial Android port; not an officially certified Temurin distribution.\n' "$SOURCE_SHA256" 0e50fe0272c635c8ac49f71903038e7c2936b923 > dist/provenance.txt
+          (cd dist && sha256sum *.tar.xz > SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        if: github.event_name == 'push' || inputs.mode == 'build'
+        with:
+          name: java25-adoptium-android-arm64
+          path: dist/
+          if-no-files-found: error
