@@ -1,4 +1,4 @@
-name: Adoptium Java 25.0.5.1 Android ARM64
+name: Adoptium Java 25.0.5.1 Android ARM64 - Build 2
 on:
   push:
     paths: ['.github/workflows/adoptium-java25.yml']
@@ -113,7 +113,7 @@ jobs:
         working-directory: upstream
         env:
           TARGET_VERSION: '25'
-          AUTOCONF_EXTRA_ARGS: '--with-version-build=2 --with-version-pre= --with-version-opt=android-custom'
+          AUTOCONF_EXTRA_ARGS: '--with-version-build=2 --with-version-pre= --with-version-opt=android-custom-b2'
         run: |
           export ANDROID_NDK_HOME="$PWD/android-ndk-r28c"
           bash 1_ci_build_arch_aarch64.sh
@@ -128,9 +128,59 @@ jobs:
           grep -E '^JAVA_VERSION="25\.0\.5\.1([+-]|")' "$RUNNER_TEMP/runtime-release"
           printf 'Adoptium source release: jdk-25.0.5.1+2\nSource archive SHA-256: %s\nAndroid build scripts: %s\nHost JDK: Eclipse Temurin 25\nUnofficial Android port; not an officially certified Temurin distribution.\n' "$SOURCE_SHA256" 0e50fe0272c635c8ac49f71903038e7c2936b923 > dist/provenance.txt
           (cd dist && sha256sum *.tar.xz > SHA256SUMS)
+      - name: Record runtime fingerprints and A/B test profile
+        if: github.event_name == 'push' || inputs.mode == 'build'
+        run: |
+          set -euo pipefail
+          cp "$RUNNER_TEMP/runtime-release" dist/runtime-release.txt
+          python3 - <<'PY'
+          import hashlib, pathlib, tarfile
+          root = pathlib.Path('dist')
+          archive = root / 'java25-adoptium-android-arm64.tar.xz'
+          records = {}
+          with tarfile.open(archive, 'r:xz') as tar:
+              for member in tar:
+                  name = member.name.removeprefix('./')
+                  if not name or name == '.':
+                      continue
+                  if name in records:
+                      raise SystemExit(f'Duplicate archive member: {name}')
+                  if member.isfile():
+                      with tar.extractfile(member) as stream:
+                          digest = hashlib.file_digest(stream, 'sha256').hexdigest()
+                      records[name] = (f'file {member.mode:04o} {member.size} {digest}', name)
+                  elif member.issym() or member.islnk():
+                      records[name] = (f'link {member.mode:04o} {member.linkname}', name)
+                  elif member.isdir():
+                      records[name] = (f'dir {member.mode:04o}', name)
+                  else:
+                      raise SystemExit(f'Unexpected archive member type: {name}')
+          for required in ('bin/java', 'lib/modules', 'lib/server/libjvm.so', 'release'):
+              if required not in records:
+                  raise SystemExit(f'Missing required runtime member: {required}')
+          (root / 'runtime-manifest.txt').write_text(''.join(f'{meta}\t{name}\n' for meta, name in sorted(records.values(), key=lambda entry: entry[1])))
+          print('HotSpot fingerprint:', records['lib/server/libjvm.so'])
+          PY
+          cat >> dist/provenance.txt <<'EOF'
+          Build 2: source compiled, original upstream-generated runtime archive preserved.
+          No GC defaults, CPU-specific code generation, or renderer settings changed.
+          Runtime manifest: per-file SHA-256, size, mode and link targets for A/B comparison.
+          EOF
+          cat > dist/gc-ab-test.txt <<'EOF'
+          MJLauncher / Android ARM64 - optional controlled experiment
+          Keep Minecraft instance, renderer, mods, graphics settings and launcher heap identical.
+          Suggested starting heap: 928 MB on a 4 GB device; let the launcher set heap size.
+          Do not append duplicate or conflicting JVM flags.
+          A: retain current known-good flags and add -Xlog:gc=info (if not already present).
+          B: same as A, additionally -XX:-ClassUnloadingWithConcurrentMark (G1 only).
+          Compare multiple warmed-up sessions in similar server conditions: pauses, maximum pause,
+          time over 100 ms, frametime and memory pressure. Class unloading may be deferred,
+          increasing metaspace/native memory; remove the experimental flag if memory worsens.
+          This profile is not applied to the runtime automatically. A rebuild is not a proven stutter fix.
+          EOF
       - uses: actions/upload-artifact@v4
         if: github.event_name == 'push' || inputs.mode == 'build'
         with:
-          name: java25-adoptium-android-arm64
+          name: java25-adoptium-android-arm64-build2
           path: dist/
           if-no-files-found: error
