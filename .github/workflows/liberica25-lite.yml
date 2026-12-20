@@ -18,7 +18,7 @@ jobs:
     timeout-minutes: 180
     env:
       SOURCE_SHA256: 48ebe67962adc2a7dc815c8231fd228f387b8a62f6c3191f9293f0cd4ba1cfb3
-      BOOT_SHA256: b71943124a2eb0342d05811c43e1927adb3dbbccbf86c6d1c042fdfe521bc8db
+      BOOT_SHA256: d27deff2b71c670c1603aa31195ccc0e28c56ccab2495231fa58a48ee4a8b1c4
     steps:
       - uses: actions/checkout@v4
         with:
@@ -85,11 +85,11 @@ jobs:
           echo 'Preflight passed; pristine source tree restored for upstream build.'
           printf '#!/bin/bash\nset -eu\ntest -d openjdk-25/.git\n' > 5_clonejdk.sh
           chmod +x 5_clonejdk.sh
-      - name: Install verified Liberica Lite host JDK
+      - name: Install verified Liberica Standard host JDK
         if: github.event_name == 'push' || inputs.mode == 'build'
         run: |
           set -euo pipefail
-          curl --fail --location --retry 3 --proto '=https' --proto-redir '=https' 'https://github.com/bell-sw/Liberica/releases/download/25.0.5.1%2B5/bellsoft-jdk25.0.5.1%2B5-linux-amd64-lite.tar.gz' -o "$RUNNER_TEMP/liberica-boot.tar.gz"
+          curl --fail --location --retry 3 --proto '=https' --proto-redir '=https' 'https://github.com/bell-sw/Liberica/releases/download/25.0.5.1%2B5/bellsoft-jdk25.0.5.1%2B5-linux-amd64.tar.gz' -o "$RUNNER_TEMP/liberica-boot.tar.gz"
           printf '%s  %s\n' "$BOOT_SHA256" "$RUNNER_TEMP/liberica-boot.tar.gz" | sha256sum -c -
           mkdir "$RUNNER_TEMP/liberica-boot"
           tar -xzf "$RUNNER_TEMP/liberica-boot.tar.gz" -C "$RUNNER_TEMP/liberica-boot" --strip-components=1
@@ -97,6 +97,8 @@ jobs:
           for tool in java javac jlink jmod jar; do test -x "$boot/bin/$tool"; done
           "$boot/bin/java" -version
           "$boot/bin/jlink" --version
+          # Lite host images omit linkable JMODs; use the Standard JDK for host tools only.
+          test -s "$boot/jmods/java.base.jmod"
           # Verify that the host tool understands the requested compression option.
           "$boot/bin/jlink" --module-path "$boot/jmods" --add-modules java.base --compress=zip-6 --output "$RUNNER_TEMP/jlink-probe"
           "$RUNNER_TEMP/jlink-probe/bin/java" -version
@@ -127,7 +129,7 @@ jobs:
           bash scripts/validate.sh dist/java25-liberica-lite-android-arm64.tar.xz
           tar -xJOf dist/java25-liberica-lite-android-arm64.tar.xz release 2>/dev/null > "$RUNNER_TEMP/runtime-release" || tar -xJOf dist/java25-liberica-lite-android-arm64.tar.xz ./release > "$RUNNER_TEMP/runtime-release"
           grep -E '^JAVA_VERSION="25\.0\.5\.1([+-]|")' "$RUNNER_TEMP/runtime-release"
-          printf 'BellSoft Liberica source release: 25.0.5.1+5\nSource archive SHA-256: %s\nHost Lite JDK SHA-256: %s\nAndroid build scripts: %s\nRuntime image: original Android module list, jlink --compress=zip-6\nUnofficial Android port, not a BellSoft-certified build.\n' "$SOURCE_SHA256" "$BOOT_SHA256" 0e50fe0272c635c8ac49f71903038e7c2936b923 > dist/provenance.txt
+          printf 'BellSoft Liberica source release: 25.0.5.1+5\nSource archive SHA-256: %s\nHost Standard JDK SHA-256: %s\nAndroid build scripts: %s\nRuntime image: original Android module list, jlink --compress=zip-6\nUnofficial Android port, not a BellSoft-certified build.\n' "$SOURCE_SHA256" "$BOOT_SHA256" 0e50fe0272c635c8ac49f71903038e7c2936b923 > dist/provenance.txt
           cp "$RUNNER_TEMP/runtime-release" dist/runtime-release.txt
           tar -tvJf dist/java25-liberica-lite-android-arm64.tar.xz > dist/archive-manifest.txt
           tar -xJOf dist/java25-liberica-lite-android-arm64.tar.xz ./lib/modules > "$RUNNER_TEMP/android-modules"
